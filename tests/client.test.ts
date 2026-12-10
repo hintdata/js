@@ -31,7 +31,7 @@ describe('запрос', () => {
     expect(items).toEqual([{ value: 'Москва' }]);
   });
 
-  it('findById идёт в /v1/find — маршрута /v1/findById у шлюза нет', async () => {
+  it('findById идёт в /v1/find — маршрута /v1/findById у API нет', async () => {
     fetchMock.mockResolvedValue(ok({ suggestions: [] }));
     await new HintData('sk_test').findById('address', 'fias-id');
     expect(lastCall().url).toBe('https://api.hintdata.ru/v1/find/address');
@@ -56,6 +56,16 @@ describe('запрос', () => {
 
     await hd.suggest('bank', 'сбер', { count: 3, fromBound: 'street' });
     expect(lastCall().body).toEqual({ query: 'сбер', count: 3 });
+  });
+
+  it('части ФИО уходят только для fio', async () => {
+    fetchMock.mockResolvedValue(ok({ suggestions: [] }));
+    const hd = new HintData('k');
+    await hd.suggest('fio', 'але', { parts: ['NAME'] });
+    expect(lastCall().body).toEqual({ query: 'але', parts: ['NAME'] });
+
+    await hd.suggest('address', 'але', { parts: ['NAME'] });
+    expect(lastCall().body).toEqual({ query: 'але' });
   });
 
   it('пустой запрос не ходит в сеть', async () => {
@@ -83,6 +93,20 @@ describe('ошибки', () => {
 
     expect(err).toBeInstanceOf(HintDataError);
     expect(err).toMatchObject({ status, code });
+  });
+
+  it('ответ 2xx не JSON — bad_response, а не network', async () => {
+    fetchMock.mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => {
+        throw new SyntaxError('Unexpected token <');
+      },
+    } as unknown as Response);
+    await expect(new HintData('k').suggest('address', 'мос')).rejects.toMatchObject({
+      status: 200,
+      code: 'bad_response',
+    });
   });
 
   it('сетевой сбой не выдаётся за пустой результат', async () => {

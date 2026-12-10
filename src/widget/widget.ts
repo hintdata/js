@@ -1,19 +1,13 @@
-/**
- * Widget — DOM-слой подсказок поверх ядра HintData. Привязывается к одному <input>/<textarea>,
- * рисует выпадашку, обрабатывает клавиатуру/выбор/drill-down. Конфиг — WidgetOptions (программно
- * через attachHints либо из data-* через parseDataAttrs); хранится сырым, чтобы setOptions мог
- * накладывать патч. Сеть/кэш/гео — в HintData.
- */
-import { HintData, HintDataError } from '../core/client';
-import { drillStep, formatSub } from '../core/address';
-import type { LocationConstraint, Service, Suggestion, SuggestOptions } from '../core/types';
-import { resolveOptions, type ResolvedOptions, type WidgetOptions } from './options';
-import { ICON, ICONS, injectStyles } from './styles';
+/** Widget: выпадающий список подсказок на одном <input> или <textarea>. */
+import { HintData, HintDataError } from '../core/client.js';
+import { drillStep, formatSub, notDeeper } from '../core/address.js';
+import { GEO_SERVICES } from '../core/locations.js';
+import type { LocationConstraint, Service, Suggestion, SuggestOptions } from '../core/types.js';
+import { resolveOptions, type ResolvedOptions, type WidgetOptions } from './options.js';
+import { warnOnce } from '../core/warn.js';
+import { ICON, ICONS, injectStyles } from './styles.js';
 
-// Все pk-доступные suggest-домены шлюза (RouteCatalog.SuggestDomains + отдельный роут cadastre).
-// Виджет generic — рисует value+саб; drill-down/гео живут только под address (гейты по domain() ниже).
-// Права решает шлюз: если ключ не проходит, клиент увидит ошибку API, а не чужую выдачу — поэтому
-// подменять сервис адресными подсказками здесь нельзя.
+// Сервисы, поддерживаемые виджетом.
 const SUPPORTED: Service[] = [
   'address',
   'cadastre',
@@ -40,8 +34,7 @@ const SUPPORTED: Service[] = [
   'postal_office',
 ];
 
-// Терпим к отсутствию значения: битая строка сервера без value/sub → рендерим пусто, а не бросаем
-// TypeError (иначе весь дропдаун падает необработанным исключением).
+// Экранирование HTML; null и undefined — пустая строка.
 function esc(s: string | null | undefined): string {
   return String(s ?? '').replace(
     /[&<>"]/g,
@@ -49,8 +42,48 @@ function esc(s: string | null | undefined): string {
   );
 }
 
-/** Счётчик виджетов на странице — из него уникальные id для aria-связок. */
+/** События, которые виджет шлёт сам: по ним не запускается поиск. */
+const OWN_EVENTS = new WeakSet<Event>();
+
+/** input и change: на них держатся биндинги (Vue v-model, Angular ngModel). */
+function notify(el: HTMLElement): void {
+  for (const type of ['input', 'change']) {
+    const event = new Event(type, { bubbles: true });
+    OWN_EVENTS.add(event);
+    el.dispatchEvent(event);
+  }
+}
+
+/** Запись value в поле. React подменяет value на самом поле, поэтому у input и textarea используется сеттер прототипа. */
+function write(el: HTMLInputElement | HTMLTextAreaElement, value: string): void {
+  const win = el.ownerDocument.defaultView;
+  const field = { input: win?.HTMLInputElement, textarea: win?.HTMLTextAreaElement }[el.localName];
+  const native = field && Object.getOwnPropertyDescriptor(field.prototype, 'value');
+  if (native?.set && Object.prototype.hasOwnProperty.call(el, 'value')) native.set.call(el, value);
+  else el.value = value;
+}
+
+function setAttr(el: Element, name: string, value: string | null): void {
+  if (null === value) el.removeAttribute(name);
+  else el.setAttribute(name, value);
+}
+
+/** Опции, от которых зависит ответ API. */
+const QUERY_OPTS = ['service', 'count', 'locations', 'from', 'to', 'parts', 'geo'] as const;
+
+/** Смещение от точки касания в пикселях, после которого касание считается жестом, а не тапом. */
+const TAP_SLOP = 16;
+
+/** Счётчик виджетов для уникальных id. */
 let seq = 0;
+
+const PARTY_STATUS_LABELS: Record<string, string> = {
+  ACTIVE: 'Действует',
+  LIQUIDATING: 'В процессе ликвидации',
+  LIQUIDATED: 'Деятельность прекращена',
+  BANKRUPT: 'Банкротство',
+  REORGANIZING: 'В процессе реорганизации',
+};
 
 export class Widget {
   private readonly el: HTMLInputElement | HTMLTextAreaElement;
@@ -63,21 +96,27 @@ export class Widget {
   private active = -1;
   private boost: LocationConstraint | null = null;
   private located = false;
-  private clampWarned = false;
-  /** Идёт рассылка собственных событий поля (см. select) — свой же input игнорируем. */
+  /** Идёт рассылка собственных событий поля (см. select). */
   private emitting = false;
   private dead = false;
   private off = false;
   private typing: ReturnType<typeof setTimeout> | undefined;
-  /** Значение, реально выбранное из подсказок — по нему отличаем подтверждённый объект от ручного ввода. */
+  private closing: ReturnType<typeof setTimeout> | undefined;
+  /** `from` выведен из родителя, а не задан интегратором. */
+  private fromDerived = false;
+  /** Атрибуты, которые виджет занимает: имя, значение сайта, значение виджета. */
+  private readonly attrs: Array<[string, string | null, string | null]>;
+  /** Значение, выбранное из подсказок. */
   private picked: string | null = null;
-  /** Опции как их передал интегратор: setOptions накладывает патч на них, а не на разрешённые. */
+  /** Опции как переданы: setOptions накладывает патч на них. */
   private raw: WidgetOptions;
-  /** Идентификаторы для aria-связок: у каждого виджета на странице свои. */
+  /** Идентификаторы для aria-связок. */
   private readonly ids: { panel: string; opt: string };
   /** Отписка от поля-родителя (опция parent). */
   private parentBound: (() => void) | null = null;
   private aborter: AbortController | null = null;
+  /** Запрос в полёте: углубление после выбора, а не поиск по тексту поля. */
+  private drilling = false;
   private readonly listeners: Array<[string, EventListener]> = [];
   private readonly winListeners: Array<[string, EventListener, AddEventListenerOptions]> = [];
 
@@ -88,68 +127,85 @@ export class Widget {
     this.o = resolveOptions(options);
     this.doc = el.ownerDocument;
 
-    el.setAttribute('autocomplete', 'off');
-
-    // Паттерн combobox: скринридер иначе не узнаёт, что список открылся и какой пункт активен —
-    // визуальной подсветки он не видит. Фокус остаётся в поле, активный пункт указываем ссылкой.
     const n = ++seq;
     this.ids = { panel: `hd-panel-${n}`, opt: `hd-opt-${n}-` };
-    el.setAttribute('role', 'combobox');
-    el.setAttribute('aria-autocomplete', 'list');
-    el.setAttribute('aria-expanded', 'false');
-    el.setAttribute('aria-controls', this.ids.panel);
+    const ours: Array<[string, string | null]> = [
+      ['autocomplete', 'off'],
+      ['role', 'combobox'],
+      ['aria-autocomplete', 'list'],
+      ['aria-expanded', 'false'],
+      ['aria-controls', this.ids.panel],
+      ['aria-activedescendant', null],
+    ];
+    this.attrs = ours.map(([name, value]) => [name, el.getAttribute(name), value]);
+    this.takeAttrs();
 
-    // открытая панель следует за полем при скролле/ресайзе (кроме flow — та в потоке сама).
-    // capture на scroll — ловим и прокрутку вложенных контейнеров; скролл самой панели не трогаем.
-    if (this.o.placement !== 'flow') {
-      const win = this.doc.defaultView ?? window;
-      // Позиционируем не чаще кадра: place() дважды читает offsetHeight, а это принудительный
-      // пересчёт макета — на каждое событие прокрутки он бы дёргал страницу клиента.
-      let frame = 0;
-      const reposition: EventListener = (e) => {
-        if (!this.panel || this.panel.style.display === 'none') return;
-        if (e.target instanceof Node && this.panel.contains(e.target)) return;
-        if (frame) return;
-        frame = win.requestAnimationFrame(() => {
-          frame = 0;
-          if (this.panel && this.panel.style.display !== 'none') this.place();
-        });
-      };
-      this.onWin(win, 'scroll', reposition, { capture: true, passive: true });
-      this.onWin(win, 'resize', reposition, { passive: true });
-    }
+    // Панель следует за полем при прокрутке (capture: и во вложенных контейнерах) и изменении размера окна, кроме flow.
+    const win = this.doc.defaultView ?? window;
+    // Не чаще раза за кадр.
+    let frame = 0;
+    const reposition: EventListener = (e) => {
+      if (frame || !this.isOpen() || 'flow' === this.o.placement) return;
+      if (e.target instanceof Node && this.panel?.contains(e.target)) return;
+      frame = win.requestAnimationFrame(() => {
+        frame = 0;
+        if (this.isOpen()) this.place();
+      });
+    };
+    this.onWin(win, 'scroll', reposition, { capture: true, passive: true });
+    this.onWin(win, 'resize', reposition, { passive: true });
 
-    // demo: тот же реальный рендер, но без сети/ключа. Данные — из options.demoItems (превью кладёт образцы).
+    // demo: без сети и ключа, данные из options.demoItems.
     if (this.o.demo) {
       this.items = this.o.demoEmpty || !this.o.demoItems ? [] : this.o.demoItems;
       queueMicrotask(() => this.render(''));
       return;
     }
 
-    // только пользовательский ввод: свой input из select() иначе перебил бы drill-down новым запросом
-    this.on('input', () => {
+    // только пользовательский ввод, не собственные события из select()
+    this.on('input', (e) => {
       if (this.emitting) return;
-      // Правка после выбора рвёт подтверждение — на это событие завязаны дочерние поля.
-      if (null !== this.picked && this.el.value !== this.picked) {
-        this.picked = null;
-        this.el.dispatchEvent(new CustomEvent('hintdata:unselect', { bubbles: true }));
+      // Правка после выбора сбрасывает выбор.
+      if (this.el.value !== this.picked) this.unselect();
+      if (OWN_EVENTS.has(e) || this.el.value.trim().length < this.o.minChars) {
+        this.stop();
+        return;
       }
       this.schedule();
     });
-    this.on('focus', () => this.onFocus());
-    // клик по уже сфокусированному полю с текстом — снова показать подсказки
+    this.on('focus', () => {
+      clearTimeout(this.closing);
+      this.onFocus();
+    });
+    // клик по сфокусированному полю с текстом снова показывает подсказки
     this.on('click', () => this.reopen());
     this.on('keydown', (e) => this.onKey(e as KeyboardEvent));
     this.on('blur', () => {
-      setTimeout(() => this.close(), 150);
+      // при возврате фокуса запрос выполняется заново
+      if (this.typing || this.aborter) this.stop();
+      clearTimeout(this.closing);
+      this.closing = setTimeout(() => this.close(), 150);
       this.reportUnconfirmed();
     });
 
     this.bindParent();
 
-    // Гео-буст грузим НА ИНИЦИАЛИЗАЦИИ (не дожидаясь фокуса) — готов до первого ввода, без гонки с первым
-    // suggest. locate() самогейтится (geo+address+!located), а geoBoost мемоизирован → N инпутов = 1 iplocate.
+    // Город по IP определяется заранее.
     void this.locate();
+  }
+
+  /** Атрибуты combobox и autocomplete="off". Значения, которые сайт сменил сам, не меняются. */
+  private takeAttrs(): void {
+    for (const [name, site, ours] of this.attrs) {
+      if (this.el.getAttribute(name) === site) setAttr(this.el, name, ours);
+    }
+  }
+
+  /** Вернуть полю атрибуты сайта. Значение, которое сайт поставил поверх нашего (например, autocomplete="new-password"), остаётся. */
+  private releaseAttrs(): void {
+    for (const [name, site, ours] of this.attrs) {
+      if (this.el.getAttribute(name) === ours) setAttr(this.el, name, site);
+    }
   }
 
   private on(type: string, fn: EventListener): void {
@@ -164,109 +220,208 @@ export class Widget {
 
   private resolve(t: string | HTMLElement | undefined | null): HTMLElement | null {
     if (!t) return null;
-    return 'string' === typeof t ? this.doc.querySelector<HTMLElement>(t) : t;
+    if ('string' !== typeof t) return t;
+    try {
+      return this.doc.querySelector<HTMLElement>(t);
+    } catch {
+      warnOnce(`"${t}" — неверный CSS-селектор, пропущен.`);
+      return null;
+    }
   }
 
-  /**
-   * Связать с полем-родителем: пока в нём не выбран объект, это поле выключено; после выбора
-   * якоримся на его `fias_id` и переходим на уровень детей. Уровень и якорь считает drillStep —
-   * та же логика, по которой виджет углубляется внутри одного поля.
-   */
+  /** По `domain()`, а не по сырому service. */
+  private isAddress(): boolean {
+    return this.domain() === 'address';
+  }
+
+  /** Через getRootNode: в shadow DOM document.activeElement указывает на хост. */
+  private hasFocus(): boolean {
+    const active = (this.el.getRootNode() as Document).activeElement;
+    return Boolean(active) && this.el.contains(active);
+  }
+
+  private isOpen(): boolean {
+    return Boolean(this.panel) && this.panel?.style.display !== 'none';
+  }
+
+  /** Связать с полем-родителем: пока в нём не выбран объект, подсказки этого поля выключены; после выбора поиск идёт внутри выбранного объекта на следующем уровне (drillStep). */
   private bindParent(): void {
     const parent = this.resolve(this.o.parent);
-    if (!parent) return;
+    if (!parent) {
+      if ('string' === typeof this.o.parent) {
+        warnOnce(`parent="${this.o.parent}" не найден, поле работает само по себе.`);
+      }
+      return;
+    }
 
     this.disable();
     const onPick = (e: Event): void => {
       const s = (e as CustomEvent<{ suggestion: Suggestion }>).detail?.suggestion;
-      const step = s && drillStep(s);
-      if (!step) return;
-      this.clear();
-      // Явно заданный уровень интегратора не перебиваем — он знает, что хочет искать.
+      if (!s) return;
+      this.reset();
+      const step = drillStep(s);
+      if (!step) {
+        this.disable();
+        return;
+      }
+      // Заданный явно `from` не заменяется.
+      const derive = this.fromDerived || !this.raw.from;
       const patch: Partial<WidgetOptions> = { locations: { [step.field]: step.fias } };
-      if (!this.raw.from) patch.from = step.bound;
+      if (derive) patch.from = notDeeper(step.bound, this.o.to);
       this.setOptions(patch);
+      this.fromDerived = derive;
       this.enable();
     };
     const onDrop = (): void => {
-      this.clear();
+      this.reset();
       this.disable();
     };
 
-    parent.addEventListener('hintdata:select', onPick);
-    parent.addEventListener('hintdata:unselect', onDrop);
+    const watch = (node: HTMLElement): (() => void) => {
+      node.addEventListener('hintdata:select', onPick);
+      node.addEventListener('hintdata:unselect', onDrop);
+      return () => {
+        node.removeEventListener('hintdata:select', onPick);
+        node.removeEventListener('hintdata:unselect', onDrop);
+      };
+    };
+    let node = parent;
+    let unwatch = watch(node);
+
+    // Если фреймворк заменил узел родителя, подписка переходит на новый узел на фазе перехвата.
+    const selector = 'string' === typeof this.o.parent ? this.o.parent : null;
+    const follow = (e: Event): void => {
+      if (node.isConnected) return;
+      const next = this.resolve(selector);
+      if (!next?.contains(e.target as Node)) return;
+      unwatch();
+      node = next;
+      unwatch = watch(node);
+    };
+    const events = selector ? ['hintdata:select', 'hintdata:unselect'] : [];
+    for (const type of events) this.doc.addEventListener(type, follow, true);
     this.parentBound = () => {
-      parent.removeEventListener('hintdata:select', onPick);
-      parent.removeEventListener('hintdata:unselect', onDrop);
+      unwatch();
+      for (const type of events) this.doc.removeEventListener(type, follow, true);
     };
   }
 
   /** Разложить выбранную подсказку по соседним полям (опция fill). */
   private spread(s: Suggestion): void {
     if (!this.o.fill) return;
-    const isAddress = this.o.service === 'address';
+    const isAddress = this.isAddress();
     for (const [alias, target] of Object.entries(this.o.fill)) {
       const el = this.resolve(target);
       if (!(el instanceof HTMLInputElement) && !(el instanceof HTMLTextAreaElement)) continue;
-      el.value = formatSub(s, [alias], isAddress);
-      el.dispatchEvent(new Event('input', { bubbles: true }));
-      el.dispatchEvent(new Event('change', { bubbles: true }));
+      const value = formatSub(s, [alias], isAddress);
+      const isPartyStatus = this.o.service === 'party' && (alias === 'state_status' || alias === 'state.status');
+      write(el, isPartyStatus ? (PARTY_STATUS_LABELS[value.toUpperCase()] ?? value) : value);
+      notify(el);
     }
   }
 
-  /** Отложенный запрос по вводу. Паузу берём из текущих опций — её мог сменить setOptions. */
+  /** Отложенный запрос по вводу. */
   private schedule(): void {
-    if (this.typing) clearTimeout(this.typing);
-    this.typing = setTimeout(() => void this.onInput(), this.o.delay);
+    clearTimeout(this.typing);
+    this.typing = setTimeout(() => {
+      this.typing = undefined;
+      void this.onInput();
+    }, this.o.delay);
   }
 
-  /**
-   * Заменить часть опций на живом виджете. Нужно связанным полям: выбрали город — второе поле
-   * ограничиваем им через `locations`, не пересоздавая виджет и не теряя фокус.
-   */
-  setOptions(patch: Partial<WidgetOptions>): void {
-    this.o = resolveOptions({ ...this.raw, ...patch });
-    this.raw = { ...this.raw, ...patch };
-    // сменился сервис или территория — прежний список уже не про то
+  /** Отменить отложенный запрос и запрос в полёте. */
+  private cancel(): void {
+    clearTimeout(this.typing);
+    this.typing = undefined;
+    this.aborter?.abort();
+    this.aborter = null;
+  }
+
+  private stop(): void {
+    this.cancel();
     this.close();
+  }
+
+  private unselect(): void {
+    if (null === this.picked) return;
+    this.picked = null;
+    this.el.dispatchEvent(new CustomEvent('hintdata:unselect', { bubbles: true }));
+  }
+
+  /** Очистка по событию родителя; в отличие от clear(), шлёт input и change. */
+  private reset(): void {
+    const changed = Boolean(this.el.value);
+    write(this.el, '');
+    this.forget();
+    if (changed) notify(this.el);
+  }
+
+  /** Заменить часть опций на живом виджете. */
+  setOptions(patch: Partial<WidgetOptions>): void {
+    if (this.dead) return;
+    const prev = this.o;
+    this.raw = { ...this.raw, ...patch };
+    this.o = resolveOptions(this.raw);
+    if ('from' in patch) this.fromDerived = false;
+    // Запрос повторяется только при изменении опций запроса; углубление после выбора не прерывается.
+    const requery =
+      'parent' in patch || QUERY_OPTS.some((k) => JSON.stringify(prev[k]) !== JSON.stringify(this.o[k]));
+    if (requery && this.aborter && !this.drilling) {
+      this.aborter.abort();
+      this.aborter = null;
+      this.schedule();
+    }
+    // Панель пересоздаётся с новыми опциями.
+    this.close();
+    this.panel?.remove();
+    this.panel = null;
     this.items = [];
     this.active = -1;
-    // Родителя переподключаем только когда его правда меняли: иначе любой патч гасил бы поле,
-    // потому что новая связка ждёт выбора в родителе.
+    // Родитель переподключается только если он изменился.
     if ('parent' in patch) {
       this.parentBound?.();
       this.parentBound = null;
-      if (this.o.parent) this.bindParent();
-      else this.enable(); // родителя сняли — поле снова самостоятельное
+      this.bindParent();
+      if (!this.parentBound) this.enable(); // родителя сняли или не нашли: поле самостоятельное
     }
   }
 
-  /** Очистить поле, список и отметку о подтверждённом выборе. */
+  /** Очистить поле, список и выбор; дочерние поля узнают об этом по hintdata:unselect. */
   clear(): void {
     this.el.value = '';
-    this.items = [];
-    this.active = -1;
-    this.picked = null;
-    this.close();
+    this.forget();
   }
 
-  /** Временно выключить подсказки, не снимая виджет (поле только для чтения, шаг мастера). */
+  private forget(): void {
+    this.items = [];
+    this.active = -1;
+    this.stop();
+    this.unselect();
+  }
+
+  /** Временно выключить подсказки, не снимая виджет. */
   disable(): void {
+    if (this.dead || this.off) return;
+    this.stop();
     this.off = true;
-    this.close();
+    this.releaseAttrs();
   }
 
   enable(): void {
+    if (this.dead || !this.off) return;
     this.off = false;
+    this.takeAttrs();
   }
 
-  /** Снять обработчики и убрать выпадашку (для SPA / повторной инициализации). */
+  /** Снять обработчики, убрать выпадашку, вернуть атрибуты. */
   destroy(): void {
+    if (this.dead) return;
+    this.close(); // до releaseAttrs
     this.dead = true;
     this.parentBound?.();
     this.parentBound = null;
-    if (this.typing) clearTimeout(this.typing);
-    this.aborter?.abort(); // запрос в полёте иначе дорисовал бы панель заново
+    this.cancel();
+    clearTimeout(this.closing);
     for (const [type, fn] of this.listeners) this.el.removeEventListener(type, fn);
     this.listeners.length = 0;
     const win = this.doc.defaultView ?? window;
@@ -274,53 +429,51 @@ export class Widget {
     this.winListeners.length = 0;
     this.panel?.remove();
     this.panel = null;
+    if (!this.off) this.releaseAttrs();
   }
 
-  /**
-   * Домен запроса: неподдержанный сервис клампим к address — но НЕ молча. Тихая подмена выглядит как
-   * рабочий виджет, который просто «неправильно ищет»: разработчик ставит cadastre, получает адресные
-   * подсказки и не понимает почему. Предупреждаем один раз на инстанс, чтобы не залить консоль.
-   */
+  /** Сервис запроса: неподдерживаемый заменяется на address с предупреждением. */
   private domain(): Service {
     if ((SUPPORTED as string[]).includes(this.o.service)) return this.o.service as Service;
-    if (!this.clampWarned) {
-      this.clampWarned = true;
-      console.warn(
-        `[hintdata] service="${this.o.service}" не поддержан виджетом → используем "address". ` +
-          'Поддержаны: ' +
-          SUPPORTED.join(', '),
-      );
-    }
+    warnOnce(
+      `service="${this.o.service}" не поддержан виджетом → используем "address". ` +
+        'Поддержаны: ' +
+        SUPPORTED.join(', '),
+    );
     return 'address';
   }
 
-  /** Опции suggest из текущего конфига. extra переопределяет дефолты; noBoost — для drill-down. */
+  /** Опции suggest из текущего конфига; extra переопределяет, noBoost отключает гео-буст. */
   private opts(extra: Partial<SuggestOptions> = {}, noBoost = false): SuggestOptions {
     const o: SuggestOptions = { count: this.o.count };
+    // Уровни только у address.
     if (this.domain() === 'address') {
       if (this.o.from) o.fromBound = this.o.from as SuggestOptions['fromBound'];
       if (this.o.to) o.toBound = this.o.to as SuggestOptions['toBound'];
-      if (this.o.locations) o.locations = this.o.locations;
-      if (this.boost && !noBoost) o.locationsBoost = [this.boost];
     }
+    if (this.o.locations) o.locations = this.o.locations;
+    if (this.o.geo && this.boost && !noBoost && GEO_SERVICES.has(this.domain())) {
+      o.locationsBoost = [this.boost];
+    }
+    if (this.domain() === 'fio' && this.o.parts) o.parts = this.o.parts;
     return { ...o, ...extra };
   }
 
   private onFocus(): void {
-    this.reopen(); // в поле уже есть текст → сразу показать подсказки
+    this.reopen(); // если в поле есть текст, подсказки показываются сразу
     void this.locate();
   }
 
-  /** Поле с текстом и закрытой выпадашкой → перезапросить и показать (фокус/клик). */
+  /** Поле с текстом и закрытым списком: запросить и показать (фокус, клик). */
   private reopen(): void {
     if (this.o.demo || this.off) return;
     if (this.el.value.trim().length < this.o.minChars) return;
-    if (this.panel && this.panel.style.display !== 'none') return; // уже открыта
+    if (this.typing || this.aborter || this.isOpen()) return; // уже ищем или открыт
     void this.onInput();
   }
 
   private async locate(): Promise<void> {
-    if (!this.o.geo || this.located || this.domain() !== 'address') return;
+    if (!this.o.geo || this.located || !GEO_SERVICES.has(this.domain())) return;
     this.located = true;
     this.boost = await this.hd.geoBoost();
   }
@@ -332,28 +485,32 @@ export class Widget {
       this.close();
       return;
     }
+    this.drilling = false;
     const items = await this.query(q, this.opts());
     if (items === null) return; // отменён более новым запросом
     this.items = items;
     this.o.onSearchComplete?.(items);
-    this.active = -1;
-    this.render(q);
+    // Без фокуса список не открывается (blur не придёт); flow открыт всегда.
+    if ('flow' === this.o.placement || this.hasFocus()) this.render(q);
+    else this.close();
   }
 
-  /** Запрос с отменой предыдущего (гонка ввода). null — этот запрос устарел. */
+  /** Запрос с отменой предыдущего. null: запрос устарел. */
   private async query(q: string, opts: SuggestOptions): Promise<Suggestion[] | null> {
     this.aborter?.abort();
     const ctrl = new AbortController();
     this.aborter = ctrl;
     try {
       const items = await this.hd.suggest(this.domain(), q, { ...opts, signal: ctrl.signal });
-      if (ctrl.signal.aborted || this.aborter !== ctrl) return null;
+      if (this.aborter !== ctrl) return null;
+      this.aborter = null;
       return items;
     } catch (e) {
-      if (ctrl.signal.aborted || this.aborter !== ctrl) return null; // отменён более новым — игнор
-      this.close(); // запрос упал (API/сеть) — ничего не показываем
+      if (this.aborter !== ctrl) return null; // отменён: cancel() или более новый запрос
+      this.aborter = null;
+      this.close(); // сбой запроса: список не показывается
       if (e instanceof HintDataError) {
-        // DOM-событие — та же ошибка для атрибутного режима (без JS колбэков onError недостижим)
+        // то же для режима data-*, где onError недоступен
         this.el.dispatchEvent(
           new CustomEvent('hintdata:error', {
             bubbles: true,
@@ -367,30 +524,23 @@ export class Widget {
   }
 
   private render(q: string): void {
-    // элемент могли пересоздать/убрать (SPA, превью), а debounce-таймер дожил — сирот не рисуем
-    if (this.dead || !this.el.isConnected) return;
+    // поле могли убрать из DOM, пока ждал таймер
+    if (this.dead || this.off || !this.el.isConnected) return;
     injectStyles(this.doc);
-    if (!this.panel) {
+    this.active = -1;
+    this.el.removeAttribute('aria-activedescendant');
+    // body мог быть заменён вместе с панелью
+    if (!this.panel?.isConnected) {
       this.panel = this.doc.createElement('div');
       this.panel.className = 'hd-panel';
       this.panel.id = this.ids.panel;
       this.panel.setAttribute('role', 'listbox');
-      // вид задаёт хост через CSS-переменные на .hd-panel; inline-override — только явные accent/radius
-      // (иначе CSS-дефолт из widget.css, переопределяемый своим CSS через .hd-panel{--hd-accent}).
+      this.panel.setAttribute('aria-label', 'Подсказки');
+      // Вид задаётся CSS-переменными на .hd-panel; inline только для заданных accent и radius.
       if (this.o.accent) this.panel.style.setProperty('--hd-accent', this.o.accent);
       if (this.o.radius) this.panel.style.setProperty('--hd-rad', this.o.radius);
-      // pointerdown (не click) — успеваем до blur инпута и одинаково ловим мышь, тап и стилус.
-      // На тапе click приходит позже закрытия по blur, поэтому выбор бы терялся.
-      const down = 'onpointerdown' in this.panel ? 'pointerdown' : 'mousedown';
-      this.panel.addEventListener(down, (e) => {
-        const btn = (e.target as HTMLElement).closest<HTMLElement>('.hd-item');
-        if (btn) {
-          e.preventDefault();
-          this.select(parseInt(btn.dataset.i || '-1', 10));
-        }
-      });
-      // inline/flow — выпадашка в контейнере поля (живёт и умирает вместе с ним); иначе — на body.
-      // В inline-режиме панель absolute поверх контента → контейнеру нужен positioning context.
+      this.bindPress(this.panel);
+      // inline и flow: список в контейнере поля, иначе на body. Для absolute-панели у контейнера нужен position.
       const flow = 'flow' === this.o.placement;
       if (this.o.inline || flow) {
         this.panel.classList.add('hd-inline');
@@ -406,9 +556,9 @@ export class Widget {
       }
     }
     if (!this.items.length) {
-      // пустое состояние — opt-in: рисуем только если задан emptyText, иначе прячем (ничего не показываем)
+      // пустой результат показывается только при заданном emptyText
       if (this.o.emptyText) {
-        this.panel.innerHTML = `<div class="hd-empty">${esc(this.o.emptyText)}</div>`;
+        this.panel.innerHTML = `<div class="hd-empty" role="presentation">${esc(this.o.emptyText)}</div>`;
         this.show();
       } else {
         this.close();
@@ -416,22 +566,19 @@ export class Widget {
       return;
     }
     const ico = this.o.icon
-      ? `<span class="hd-ico">${typeof this.o.icon === 'string' ? this.o.icon : ICONS[this.o.service] || ICON}</span>`
+      ? `<span class="hd-ico" aria-hidden="true">${typeof this.o.icon === 'string' ? this.o.icon : ICONS[this.o.service] || ICON}</span>`
       : '';
     const items = this.items
       .map((s, i) => {
-        const active = i === this.active ? ' hd-active' : '';
         const inner = this.o.formatResult ? this.o.formatResult(s, q) : this.defaultItem(s, q);
-        // tabindex=-1: пункты нельзя ловить Tab'ом — фокус остаётся в поле, список ведём
-        // через aria-activedescendant (паттерн combobox).
+        // tabindex=-1: фокус остаётся в поле, активный пункт указывается через aria-activedescendant
         return (
-          `<button type="button" class="hd-item${active}" data-i="${i}" tabindex="-1"` +
-          ` id="${this.ids.opt}${i}" role="option" aria-selected="${i === this.active}">${ico}${inner}</button>`
+          `<button type="button" class="hd-item" data-i="${i}" tabindex="-1"` +
+          ` id="${this.ids.opt}${i}" role="option" aria-selected="false">${ico}${inner}</button>`
         );
       })
       .join('');
-    // honest-unknown: «адрес не найден» ТОЛЬКО для конкретного адреса (есть номер дома в конце запроса) при
-    // низкой уверенности. На typeahead/общем запросе («листвянка» — много валидных, P низкий) НЕ показываем.
+    // Предупреждение «адрес не найден» только если запрос оканчивается номером дома и уверенность низкая.
     const top = this.items[0];
     const specific = /(?:^|\s)\d[\d/\-а-яё]*\s*$/i.test(q);
     const low =
@@ -440,26 +587,27 @@ export class Widget {
       typeof top?.confidence === 'number' &&
       top.confidence < this.o.honestThreshold;
     const headText = low ? this.o.honestText : this.o.hint;
-    const head = headText ? `<div class="hd-hint${low ? ' hd-low' : ''}">${esc(headText)}</div>` : '';
+    const head = headText
+      ? `<div class="hd-hint${low ? ' hd-low' : ''}" role="presentation">${esc(headText)}</div>`
+      : '';
     this.panel.innerHTML = head + items;
     this.show();
+    this.panel.scrollTop = 0;
   }
 
-  /** Дефолтная разметка пункта: главная строка (с подсветкой) + саб-строка из полей. */
+  /** Разметка пункта по умолчанию: главная строка с подсветкой и строка из `fields`. */
   private defaultItem(s: Suggestion, q: string): string {
-    // Форма данных — от СЫРОГО сервиса, не от клампа domain(): у неадресных сервисов поля плоские
-    // (s[field]), и ADDRESS_FIELD-маппинг дал бы пустой саб. Кламп меняет только КУДА уходит запрос.
-    const sub = formatSub(s, this.o.fields, this.o.service === 'address');
+    const sub = formatSub(s, this.o.fields, this.isAddress());
     return `<span class="hd-txt"><span class="hd-main">${this.hl(this.labelOf(s), q)}</span>${sub ? `<span class="hd-sub">${esc(sub)}</span>` : ''}</span>`;
   }
 
-  /** Главная строка пункта (опция label, по умолчанию = selected): алиас поля, пустой алиас — полный value. */
+  /** Главная строка пункта (опция label): пустой алиас заменяется полным value. */
   private labelOf(s: Suggestion): string {
     if (!this.o.label || this.o.label === 'value') return s.value;
-    return formatSub(s, [this.o.label], this.o.service === 'address') || s.value;
+    return formatSub(s, [this.o.label], this.isAddress()) || s.value;
   }
 
-  // показать панель: flow — статично в потоке, остальные — спозиционировать у поля (с флипом)
+  // flow показывается в потоке, остальные позиционируются у поля
   private show(): void {
     if (!this.panel) return;
     this.el.setAttribute('aria-expanded', 'true');
@@ -470,7 +618,7 @@ export class Widget {
     this.place();
   }
 
-  /** Отметить активный пункт: класс для глаза, aria-* для скринридера. Без перерисовки списка. */
+  /** Отметить активный пункт классом и aria-атрибутами. */
   private markActive(): void {
     if (!this.panel) return;
     const items = this.panel.querySelectorAll<HTMLElement>('.hd-item');
@@ -482,38 +630,43 @@ export class Widget {
     const cur = this.active >= 0 ? `${this.ids.opt}${this.active}` : null;
     if (cur) this.el.setAttribute('aria-activedescendant', cur);
     else this.el.removeAttribute('aria-activedescendant');
+    if (this.active >= 0) this.reveal(items[this.active]);
   }
 
-  // подсветка совпавших слов запроса в значении
+  /** Прокрутить список до активного пункта; scrollIntoView прокрутил бы и страницу. */
+  private reveal(item: HTMLElement | undefined): void {
+    const p = this.panel;
+    if (!p || !item || item.offsetParent !== p) return; // у flow нет прокрутки
+    const head = p.querySelector<HTMLElement>('.hd-hint')?.offsetHeight ?? 0;
+    const bottom = item.offsetTop + item.offsetHeight - p.clientHeight;
+    if (item.offsetTop - head < p.scrollTop) p.scrollTop = item.offsetTop - head;
+    else if (bottom > p.scrollTop) p.scrollTop = bottom;
+  }
+
+  // подсветка слов запроса в значении
   private hl(value: string, q: string): string {
-    const safe = esc(value);
     const words = q
       .split(/\s+/)
       .filter((w) => w.length >= 2)
       .map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-    if (!words.length) return safe;
-    try {
-      return safe.replace(new RegExp(`(${words.join('|')})`, 'gi'), '<i class="hd-hl">$1</i>');
-    } catch {
-      return safe;
-    }
+    if (!words.length) return esc(value);
+    // поиск в неэкранированном тексте
+    return String(value ?? '')
+      .split(new RegExp(`(${words.join('|')})`, 'gi'))
+      .map((part, i) => (i % 2 ? `<i class="hd-hl">${esc(part)}</i>` : esc(part)))
+      .join('');
   }
 
-  /**
-   * Спозиционировать панель у поля поверх контента. Сторона: top/bottom — как сказали; auto — вниз,
-   * а вверх только если вниз целиком не влезает И сверху места больше. Высота клампится к доступному
-   * месту во вьюпорте (низ ≥96px — огрызок у края не показываем). Координаты — от offsetParent:
-   * floating-панель лежит на body (документные scrollX/scrollY), inline — в спозиционированном хосте.
-   */
+  /** Спозиционировать панель у поля: auto выбирает сторону по свободному месту, высота ограничивается видимой областью, координаты считаются от offsetParent. */
   private place(): void {
     if (!this.panel) return;
     const p = this.panel;
     const win = this.doc.defaultView ?? window;
     const r = this.el.getBoundingClientRect();
-    const gap = 4; // зазор поле↔панель
-    const edge = 8; // не прилипать к краю вьюпорта
+    const gap = 4;
+    const edge = 8;
     p.style.display = 'block';
-    p.style.maxHeight = ''; // сброс прошлого клампа → натуральная высота (CSS-потолок остаётся)
+    p.style.maxHeight = '';
     const want = p.offsetHeight;
     const below = win.innerHeight - r.bottom - gap - edge;
     const above = r.top - gap - edge;
@@ -532,55 +685,129 @@ export class Widget {
     let dx = win.scrollX;
     let dy = win.scrollY;
     const op = p.offsetParent;
-    if (op instanceof HTMLElement && op !== this.doc.body && op !== this.doc.documentElement) {
+    if (op instanceof HTMLElement && 'static' !== win.getComputedStyle(op).position) {
       const or = op.getBoundingClientRect();
-      dx = -or.left - op.clientLeft;
-      dy = -or.top - op.clientTop;
+      const scrolls = op !== this.doc.scrollingElement; // прокрутка документа учтена в rect
+      dx = -or.left - op.clientLeft + (scrolls ? op.scrollLeft : 0);
+      dy = -or.top - op.clientTop + (scrolls ? op.scrollTop : 0);
     }
     p.style.left = `${r.left + dx}px`;
     p.style.top = `${('bottom' === side ? r.bottom + gap : r.top - h - gap) + dy}px`;
     p.style.width = `${r.width}px`;
   }
 
-  /** Ушли из поля со значением, которого нет среди выбранных — объект не подтверждён. */
+  /** Фокус ушёл, а значение не выбрано из подсказок. */
   private reportUnconfirmed(): void {
     if (!this.o.onSelectNothing) return;
     const v = this.el.value.trim();
-    if (v && v !== this.picked) this.o.onSelectNothing(v);
+    if (v && v !== this.picked?.trim()) this.o.onSelectNothing(v);
   }
 
-  private select(i: number): void {
-    const s = this.items[i];
-    if (!s) return;
-    this.el.value = this.o.formatSelected ? this.o.formatSelected(s) : this.selectedValue(s);
+  /** Одно нажатие выбирает один раз: мышь и перо при нажатии, палец при отпускании без прокрутки. */
+  private bindPress(panel: HTMLDivElement): void {
+    const win = this.doc.defaultView ?? window;
+    let tap: { item: HTMLElement; s: Suggestion; id: number; x: number; y: number } | null = null;
+    let taken: HTMLElement | null = null;
+    let tapped = false;
+    const itemOf = (e: Event): HTMLElement | null => (e.target as Element).closest<HTMLElement>('.hd-item');
+    const forget = (): void => {
+      tap = null;
+      win.removeEventListener('pointerup', release, true);
+      win.removeEventListener('pointercancel', release, true);
+    };
+    const choose = (item: HTMLElement, s: Suggestion | undefined): void => {
+      taken = item;
+      forget();
+      this.select(s);
+    };
+    const release = (e: PointerEvent): void => {
+      if (!tap || e.pointerId !== tap.id) return;
+      const { item, s, x, y } = tap;
+      forget();
+      // pointercancel не приходит, если страница отменяет touchmove
+      if ('pointercancel' === e.type) return;
+      if (Math.abs(e.clientX - x) > TAP_SLOP || Math.abs(e.clientY - y) > TAP_SLOP) return;
+      tapped = true;
+      choose(item, s);
+    };
+
+    // без Pointer Events (старый Safari) используется mousedown
+    panel.addEventListener('onpointerdown' in panel ? 'pointerdown' : 'mousedown', (e) => {
+      forget();
+      tapped = false;
+      const item = itemOf(e);
+      if (!item) return;
+      // подавляет mousedown и mouseup, чтобы попап сайта не счёл выбор кликом снаружи
+      e.preventDefault();
+      const { button, clientX: x, clientY: y, pointerId: id, pointerType } = e as PointerEvent;
+      const s = this.items[Number(item.dataset.i)];
+      // касание не доходит до страницы до выбора
+      if ('touch' === pointerType) e.stopPropagation();
+      if (!s || button > 0) return;
+      if ('touch' !== pointerType) {
+        choose(item, s);
+        return;
+      }
+      tap = { item, s, id, x, y };
+      // на окне: список мог быть пересобран во время касания
+      win.addEventListener('pointerup', release, true);
+      win.addEventListener('pointercancel', release, true);
+    });
+    const ownTouch = (e: Event): void => {
+      if (itemOf(e)) e.stopPropagation();
+    };
+    panel.addEventListener('touchstart', ownTouch, { passive: true });
+    // click от касания не должен попасть в элемент под закрытым списком
+    panel.addEventListener('touchend', (e) => {
+      if (tapped && e.cancelable) e.preventDefault();
+      tapped = false;
+    });
+    // фокус остаётся в поле
+    panel.addEventListener('mousedown', (e) => e.preventDefault());
+    // click с detail 0 приходит от скринридеров
+    panel.addEventListener('click', (e) => {
+      const item = itemOf(e);
+      if (item && item !== taken && 0 === e.detail) choose(item, this.items[Number(item.dataset.i)]);
+    });
+  }
+
+  private select(s: Suggestion | undefined): void {
+    if (!s || this.dead || this.off) return;
+    this.cancel();
+    const focused = this.hasFocus();
+    write(this.el, this.o.formatSelected ? this.o.formatSelected(s) : this.selectedValue(s));
     this.picked = this.el.value;
     this.emitting = true;
     try {
       this.el.dispatchEvent(
         new CustomEvent('hintdata:select', { bubbles: true, detail: { value: s.value, suggestion: s } }),
       );
-      // input обязателен: на нём держатся биндинги (Vue v-model, Angular ngModel, React onChange) —
-      // без него значение попадает в DOM, но не в состояние приложения.
-      this.el.dispatchEvent(new Event('input', { bubbles: true }));
-      this.el.dispatchEvent(new Event('change', { bubbles: true }));
+      notify(this.el);
+      if (null !== this.picked) this.picked = this.el.value; // маска сайта могла изменить значение
     } finally {
       this.emitting = false;
     }
     this.spread(s);
     this.o.onSelect?.(s);
-    // После выбора сразу подсказываем продолжение вглубь (город → улица → дом → квартира).
+    // onSelect мог снять, выключить, очистить виджет или увести фокус
+    if (this.dead || this.off || null === this.picked || (focused && !this.hasFocus())) {
+      this.close();
+      return;
+    }
+    // После выбора предлагается следующий уровень адреса.
     void this.drillDown(s);
   }
 
-  /** Значение для поля при выборе (опция selected): алиас без formatSelected; пустой алиас — полный value. */
+  /** Значение для поля при выборе (опция selected): пустой алиас заменяется полным value. */
   private selectedValue(s: Suggestion): string {
-    if (!this.o.selected) return s.value;
-    return formatSub(s, [this.o.selected], this.o.service === 'address') || s.value;
+    const value = s.value ?? '';
+    if (!this.o.selected) return value;
+    return formatSub(s, [this.o.selected], this.isAddress()) || value;
   }
 
   private async drillDown(s: Suggestion): Promise<void> {
-    // только address; demo / фикс-уровень (to задан) — не углубляемся
-    if (this.o.demo || this.domain() !== 'address' || this.o.to) {
+    // только address, не в demo и не при заданном to
+    if (this.o.demo || !this.isAddress() || this.o.to) {
       this.close();
       return;
     }
@@ -589,28 +816,38 @@ export class Widget {
       this.close();
       return;
     }
-    // Якорим запрос на выбранный объект (его *_fias_id), иначе текст вроде «парк Пискарёвский»
-    // под from_bound цепляет чужие «…парк» объекты.
+    // Старый список остаётся на экране, но не выбирается.
+    this.items = [];
+    this.drilling = true;
+    // Поиск ограничен fias выбранного объекта.
     const raw = await this.query(
       s.value,
       this.opts({ fromBound: step.bound, locations: [{ [step.field]: step.fias }] }, true),
     );
     if (raw === null) return;
-    const items = raw.filter((it) => it.fias_id !== s.fias_id); // не показываем сам выбранный объект среди детей
+    const items = raw.filter((it) => it.fias_id !== s.fias_id); // выбранный объект не повторяется в списке
     if (!items.length) {
       this.close();
       return;
     }
     this.items = items;
-    this.active = -1;
     this.render('');
   }
 
   private onKey(e: KeyboardEvent): void {
-    if (!this.panel || this.panel.style.display === 'none') return;
-    // Escape закрывает и пустое состояние (emptyText): панель видна, а списка нет.
+    if (e.isComposing) return; // Enter и стрелки обрабатывает IME
+    const open = this.isOpen();
+    // Escape закрывает список и отменяет запрос.
     if (e.key === 'Escape') {
-      this.close();
+      if (open) e.preventDefault(); // чтобы не закрылся <dialog>
+      this.stop();
+      return;
+    }
+    if (!open) return;
+    // Enter выбирает активный пункт и не отправляет форму
+    if (e.key === 'Enter' && this.active >= 0) {
+      e.preventDefault();
+      this.select(this.items[this.active]);
       return;
     }
     if (!this.items.length) return;
@@ -620,20 +857,14 @@ export class Widget {
       this.markActive();
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
-      this.active = (this.active - 1 + this.items.length) % this.items.length;
+      this.active = (this.active <= 0 ? this.items.length : this.active) - 1;
       this.markActive();
-    } else if (e.key === 'Enter') {
-      if (this.active >= 0) {
-        e.preventDefault();
-        this.select(this.active);
-      }
-    } else if (e.key === 'Escape') {
-      this.close();
     }
   }
 
   private close(): void {
     if (this.panel) this.panel.style.display = 'none';
+    if (this.dead || this.off) return; // атрибуты уже возвращены сайту
     this.el.setAttribute('aria-expanded', 'false');
     this.el.removeAttribute('aria-activedescendant');
   }

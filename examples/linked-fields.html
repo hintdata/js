@@ -26,10 +26,6 @@
         border: 1px solid #d1d5db;
         border-radius: 8px;
       }
-      input:disabled {
-        background: #f3f4f6;
-        color: #9ca3af;
-      }
       pre {
         background: #f6f7f9;
         padding: 0.75rem;
@@ -47,13 +43,12 @@
   <body>
     <h1>Связанные поля</h1>
     <p>
-      Атрибут <code>data-parent</code> связывает поля: пока в родителе ничего не выбрано, дочернее выключено,
-      а после выбора виджет сам якорит поиск по <code>fias_id</code> и переходит на уровень детей. Правка
-      родителя сбрасывает цепочку. JavaScript для этого не нужен.
+      Атрибут <code>data-parent</code> связывает поля: пока в родителе ничего не выбрано, дочернее поле
+      работает без подсказок, а после выбора ищет только внутри выбранного объекта, по его
+      <code>fias_id</code>. Правка родителя сбрасывает цепочку. JavaScript для этого не нужен.
     </p>
     <p>
-      Каждое поле цепочки получает от API полный адрес — без <code>data-selected</code> во все три поля лёг бы
-      один и тот же текст. Атрибут обрезает подстановку до своего уровня (город/улицу/дом).
+      Атрибут <code>data-selected</code> оставляет в поле только свой уровень: город, улицу или дом.
     </p>
 
     <label for="city">Город</label>
@@ -96,6 +91,36 @@
 
     <label for="fill-street">Улица</label>
     <input id="fill-street" readonly />
+
+    <h2>Вложенные поля: реквизиты организации</h2>
+    <p>
+      Алиас может указывать ВНУТРЬ объекта: <code>data-fill-management-name</code> читает
+      <code>management.name</code>. Объект целиком в поле не попадёт, указывайте поле внутри него. Исключение
+      — объект с <code>value</code>, как <code>address</code>.
+    </p>
+
+    <label for="party">Организация</label>
+    <input
+      id="party"
+      data-hintdata="party"
+      data-fill-inn="#p-inn"
+      data-fill-kpp="#p-kpp"
+      data-fill-management-name="#p-boss"
+      data-fill-address="#p-addr"
+      placeholder="Название, ИНН или ОГРН"
+    />
+
+    <label for="p-inn">ИНН</label>
+    <input id="p-inn" readonly />
+
+    <label for="p-kpp">КПП</label>
+    <input id="p-kpp" readonly />
+
+    <label for="p-boss">Руководитель</label>
+    <input id="p-boss" readonly />
+
+    <label for="p-addr">Адрес</label>
+    <input id="p-addr" readonly />
 
     <h2>Выбранный объект</h2>
     <pre id="out">—</pre>

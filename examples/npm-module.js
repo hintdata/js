@@ -13,18 +13,17 @@ const hints = attachHints(document.querySelector('#address'), {
   count: 7,
   fields: ['postal', 'city'],
   honest: true, // предупреждать, когда конкретный дом сомнителен
-  // Разложить выбранный объект по соседним полям — руками присваивать не нужно.
+  // Разложить выбранный объект по соседним полям.
   fill: { postal: '#postal', city: '#city' },
-  // Без этого отозванный ключ и превышенный лимит выглядят как «ничего не нашлось».
+  // Сбой запроса: код ошибки и HTTP-статус.
   onError: (e) => console.warn('подсказки недоступны:', e.code, e.status),
-  // Значение вписали руками, а не выбрали — для доставки это разные вещи.
+  // Значение введено вручную, а не выбрано.
   onSelectNothing: (value) => console.warn('адрес не подтверждён:', value),
 });
 
-// В SPA виджет снимают вместе с компонентом, иначе выпадашка переживёт своё поле.
-window.addEventListener('beforeunload', () => hints.destroy());
+// В SPA вызывайте hints.destroy() при удалении компонента.
 
-// 2. Свой UI: клиент возвращает данные, отрисовка на вас.
+// 2. Свой интерфейс: клиент возвращает данные, рисуете их сами.
 const hd = new HintData(KEY);
 
 async function search(query) {
@@ -43,4 +42,4 @@ async function search(query) {
   }
 }
 
-export { search };
+export { hints, search };

@@ -1,4 +1,4 @@
-/** CSS-импорт как строка (esbuild loader:.css=text) — для впекания стилей виджета в бандл. */
+/** CSS-импорт как строка. */
 declare module '*.css' {
   const css: string;
   export default css;

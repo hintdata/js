@@ -1,27 +1,19 @@
-/**
- * Опции виджета: программные (attachHints(input, options)) и из data-* (standalone /widget.js).
- * resolveOptions применяет дефолты/клампы → ResolvedOptions (с ними работает Widget).
- */
-import type { HintData, HintDataError } from '../core/client';
-import type { LocationConstraint, Service, Suggestion } from '../core/types';
+/** Опции виджета: программные (attachHints) и из data-* (standalone widget.js). */
+import type { HintData, HintDataError } from '../core/client.js';
+import type { FioPart, LocationConstraint, Service, Suggestion } from '../core/types.js';
+import { warnOnce } from '../core/warn.js';
 
-/** Колбэки кастомизации (как у dadata). */
+/** Колбэки виджета. */
 export interface WidgetCallbacks {
   /** Выбрана подсказка (клик/Enter). */
   onSelect?: (suggestion: Suggestion) => void;
   /** Пришёл список подсказок (после запроса). */
   onSearchComplete?: (suggestions: Suggestion[]) => void;
-  /**
-   * Запрос не удался. Виджет гасит сбой сам (просто не открывает список), поэтому без этого колбэка
-   * отозванный ключ и превышенный лимит выглядят снаружи так же, как «ничего не нашлось».
-   */
+  /** Запрос не удался. Без этого колбэка виджет сбой не показывает: список просто не открывается. */
   onError?: (error: HintDataError) => void;
-  /**
-   * Поле потеряло фокус, а значение не выбрано из подсказок. Нужно, чтобы отличить подтверждённый
-   * объект (есть `fias_id`) от текста, набранного руками — например, перед оформлением доставки.
-   */
+  /** Поле потеряло фокус, а значение не выбрано из подсказок. */
   onSelectNothing?: (value: string) => void;
-  /** Своя разметка пункта: вернуть HTML для внутренностей `.hd-item` (иначе дефолт: значение+саб-строка). */
+  /** Своя разметка пункта: HTML для внутренностей `.hd-item`, вставляется как есть — экранируйте значения. */
   formatResult?: (suggestion: Suggestion, query: string) => string;
   /** Что подставить в поле при выборе (иначе `suggestion.value` целиком). */
   formatSelected?: (suggestion: Suggestion) => string;
@@ -29,80 +21,84 @@ export interface WidgetCallbacks {
 
 /** Публичные опции attachHints. Всё опционально — дефолты в resolveOptions. */
 export interface WidgetOptions extends WidgetCallbacks {
-  /** Сервис подсказок, по умолчанию address. `string & {}` — чтобы редактор подсказывал known-значения,
-   *  но новый домен шлюза можно было передать до обновления пакета. */
+  /** Сервис подсказок, по умолчанию address. Неизвестный заменяется на address с предупреждением в консоли. */
   service?: Service | (string & {});
-  /** Публичный pk_-ключ. */
+  /** Публичный pk_-ключ. key, url и client задаются при attachHints, setOptions их не меняет. */
   key?: string;
   /** База API (по умолчанию https://api.hintdata.ru). */
   url?: string;
-  /**
-   * Готовый клиент на всю форму. Без него каждое поле заводит свой — со своим кэшем, поэтому
-   * одинаковый запрос в двух полях уходит и тарифицируется дважды.
-   */
+  /** Готовый клиент на всю форму: поля с общим клиентом делят кэш ответов. Без него у каждого поля свой клиент. */
   client?: HintData;
   /**
-   * Поле-родитель (элемент или CSS-селектор) — связанные поля без ручной обвязки. Пока в родителе
-   * ничего не выбрано, это поле выключено; после выбора виджет сам якорит поиск по `fias_id`
-   * выбранного объекта и переходит на следующий уровень. Правка родителя сбрасывает цепочку.
+   * Поле-родитель (элемент или CSS-селектор) для связанных полей. Пока в родителе ничего не выбрано,
+   * подсказки этого поля выключены; после выбора поиск идёт внутри выбранного объекта на следующем уровне.
+   * Правка родителя сбрасывает цепочку.
    */
   parent?: string | HTMLInputElement | HTMLTextAreaElement;
   /**
    * Разложить выбранную подсказку по соседним полям: алиас поля → элемент или CSS-селектор.
    * Например `{ postal: '#zip', city: '#city' }`. Алиасы — как у `fields`.
    */
-  fill?: Record<string, string | HTMLInputElement>;
+  fill?: Record<string, string | HTMLInputElement | HTMLTextAreaElement>;
+  /** Цвет выделения, любой CSS-цвет. Не задан — берётся `--hd-accent`. */
   accent?: string;
+  /** Скругление списка, px (0–64). Не задан — берётся `--hd-rad`. */
   radius?: number;
-  /** Иконка у каждого результата: false (умолч.) — нет; true — стрелка-метка; строка — свой HTML/SVG/emoji. */
+  /**
+   * Иконка у каждого пункта: false (по умолчанию) — нет; true — иконка сервиса; строка — свой HTML/SVG/эмодзи.
+   * Строка, в том числе из `data-icon`, вставляется как доверенный HTML: не берите её у посетителей.
+   */
   icon?: boolean | string;
-  /** Поля саб-строки (строка/массив; умолч. "value" — только значение, без саб-строки, как у dadata). */
+  /** Поля подписи под значением: массив или строка через запятую. По умолчанию "value": только значение, без подписи. */
   fields?: string[] | string;
-  /**
-   * Что подставить в поле после выбора — алиас поля, как у `fields`/`fill`; по умолчанию `value`,
-   * полный текст подсказки. Для связанных полей `data-selected="street"` оставляет в поле только
-   * улицу, а не полный адрес, который туда кладёт родитель.
-   */
+  /** Что подставить в поле после выбора: алиас поля, как у `fields` и `fill`; по умолчанию `value`. Например, `data-selected="street"` оставляет только улицу. */
   selected?: string;
-  /**
-   * Главная строка пункта списка — алиас поля, как у `selected`. По умолчанию равна `selected`: если в
-   * поле уходит только улица, список тоже показывает улицы («Пискунова»), а не полный адрес. `label: 'value'`
-   * возвращает полный текст в список при сохранении `selected`. Пустой алиас у подсказки — полный `value`.
-   */
+  /** Главная строка пункта списка: алиас поля, по умолчанию равен `selected`. `label: 'value'` показывает полный текст. Пустой алиас у подсказки заменяется полным `value`. */
   label?: string;
-  /** Текст-подсказка под списком (умолч. "" — скрыто, чистый дропдаун; задать строку чтобы показать). */
+  /** Текст-шапка над списком. По умолчанию пусто: шапки нет. */
   hint?: string;
+  /** Текст при пустом результате. По умолчанию пусто: список просто не открывается. */
   emptyText?: string;
-  /** Честный «адрес не найден» при низкой уверенности реранкера (только address; умолч. false, opt-in). */
+  /** Предупреждение «адрес не найден» при низкой уверенности (только address; по умолчанию false). */
   honest?: boolean;
-  /** Текст-шапка при низкой уверенности (умолч. «Адрес не найден. Возможно, вы искали:»). */
+  /** Текст предупреждения (по умолчанию «Адрес не найден. Возможно, вы искали:»). */
   honestText?: string;
-  /** Порог confidence (0..1) ниже которого = «не найден» (умолч. 0.3). */
+  /** Порог уверенности 0–1: ниже него адрес считается сомнительным (по умолчанию 0.3). */
   honestThreshold?: number;
+  /** Сколько подсказок показывать, 1–20 (по умолчанию 7). */
   count?: number;
+  /** С какого символа запрашивать, 1–10 (по умолчанию 1). */
   minChars?: number;
+  /** Пауза после набора, мс, 0–2000 (по умолчанию 100). */
   delay?: number;
-  /** Гео-приоритет по IP (только address, по умолчанию true). */
+  /** Город посетителя через iplocate поднимает его подсказки (address и party, по умолчанию true). */
   geo?: boolean;
   /**
-   * Ограничить территорией (только address). Строка — сокращение для региона; объект или массив —
-   * любое ограничение API: `{ city: 'Тверь' }`, `{ city_fias_id: '…' }`. Для связанных полей точнее
-   * ограничивать по `*_fias_id` выбранного объекта, а не по имени.
+   * Ограничить территорией (address и party). Строка — сокращение для региона: у address название
+   * («Москва»), у party двузначный код региона («77»; иная строка игнорируется). Объект или массив —
+   * ограничение API. У address любое: `{ city: 'Тверь' }`, `{ city_fias_id: '…' }`; по `*_fias_id` точнее,
+   * чем по названию. У party только `{ region: '77' }` или
+   * `{ kladr_id: '…' }` (учитываются первые две цифры). Если условие не сработает, в консоли будет предупреждение.
    */
   locations?: string | LocationConstraint | LocationConstraint[];
-  /** Срез по уровню from_bound/to_bound (только address). */
+  /** Верхний уровень среза: region, area, city, settlement, street, house или flat (только address). */
   from?: string;
+  /** Нижний уровень среза, те же значения, что у `from`. Задан — углубление по уровням выключено (только address). */
   to?: string;
-  /** Выпадашка в контейнере поля (а не плавающая на body) — для встраивания в свой блок. */
+  /**
+   * Только эти части ФИО (только fio): массив или строка через запятую — `'NAME'`, `'SURNAME,PATRONYMIC'`.
+   * Для отдельных полей формы: поле «Имя» подсказывает имена, а не полные ФИО.
+   */
+  parts?: FioPart[] | string;
+  /** Список внутри контейнера поля, а не на body. */
   inline?: boolean;
   /**
-   * Позиция выпадашки. auto (умолч.) — поверх контента вниз от поля, при нехватке места во
-   * вьюпорте — вверх (высота клампится к доступному месту); top/bottom — фиксированная сторона;
-   * flow — в потоке документа под полем (двигает контент ниже; умолчание demo-режима — для
-   * постоянно открытых витрин).
+   * Где раскрывается список. auto (по умолчанию): вниз поверх контента, при нехватке места — вверх,
+   * высота подгоняется под свободное место; top/bottom — фиксированная сторона;
+   * flow — в потоке документа под полем, контент сдвигается ниже (для постоянно раскрытых блоков).
    */
   placement?: 'auto' | 'bottom' | 'top' | 'flow';
-  /** @internal Витрина без сети для наших демо-страниц: данные из demoItems, в документацию не выносим. */
+  /** @internal Режим демо без сети: данные из demoItems. */
   demo?: boolean;
   /** @internal */
   demoEmpty?: boolean;
@@ -130,28 +126,50 @@ export interface ResolvedOptions extends WidgetCallbacks {
   locations: LocationConstraint[] | null;
   from: string | null;
   to: string | null;
+  parts: FioPart[] | null;
   inline: boolean;
   placement: 'auto' | 'bottom' | 'top' | 'flow';
   demo: boolean;
   demoEmpty: boolean;
   demoItems: Suggestion[] | null;
   parent: string | HTMLInputElement | HTMLTextAreaElement | null;
-  fill: Record<string, string | HTMLInputElement> | null;
+  fill: Record<string, string | HTMLInputElement | HTMLTextAreaElement> | null;
 }
 
 const PLACEMENTS = ['auto', 'bottom', 'top', 'flow'] as const;
 
 const clampInt = (v: unknown, min: number, max: number, def: number): number => {
-  // из data-* значение приходит строкой; всё прочее (объект, undefined) — к дефолту
+  // из data-* приходит строка; нечисловое значение заменяется на дефолт
   const n = typeof v === 'number' ? v : typeof v === 'string' ? parseInt(v, 10) : NaN;
   if (Number.isNaN(n)) return def;
-  return Math.min(max, Math.max(min, n));
+  return Math.min(max, Math.max(min, Math.trunc(n)));
 };
 
-/** Строка — сокращение для региона (в т.ч. из data-locations); объект/массив идут в API как есть. */
-function toLocations(v: WidgetOptions['locations']): LocationConstraint[] | null {
+const FIO_PARTS: readonly FioPart[] = ['SURNAME', 'NAME', 'PATRONYMIC'];
+
+/** Части ФИО из массива или строки через запятую; неизвестные отбрасываются, пусто — null. */
+function toParts(v: WidgetOptions['parts']): FioPart[] | null {
   if (!v) return null;
-  if ('string' === typeof v) return [{ region: v }];
+  const list = ('string' === typeof v ? v.split(',') : v).map((p) => p.trim().toUpperCase());
+  const parts = FIO_PARTS.filter((p) => list.includes(p));
+  return parts.length ? parts : null;
+}
+
+/**
+ * Строка: сокращение для региона (в том числе из data-locations), объект и массив отправляются как есть.
+ * У party принимается только двузначный код региона, иная строка игнорируется с предупреждением.
+ */
+function toLocations(v: WidgetOptions['locations'], service: string): LocationConstraint[] | null {
+  if (!v) return null;
+  if ('string' === typeof v) {
+    if ('party' === service && !/^\d{2}$/.test(v)) {
+      warnOnce(
+        `locations="${v}" у party игнорируется, поиск идёт по всей России. Нужен код региона из двух цифр, например "77".`,
+      );
+      return null;
+    }
+    return [{ region: v }];
+  }
   const list = Array.isArray(v) ? v : [v];
   return list.length ? list : null;
 }
@@ -176,16 +194,17 @@ export function resolveOptions(o: WidgetOptions): ResolvedOptions {
     emptyText: o.emptyText || '',
     honest: o.honest ?? false,
     honestText: o.honestText ?? 'Адрес не найден. Возможно, вы искали:',
-    honestThreshold: typeof o.honestThreshold === 'number' ? o.honestThreshold : 0.3,
+    honestThreshold: Number.isFinite(o.honestThreshold) ? (o.honestThreshold as number) : 0.3,
     count: clampInt(o.count, 1, 20, 7),
     minChars: clampInt(o.minChars, 1, 10, 1),
     delay: clampInt(o.delay, 0, 2000, 100),
     geo: o.geo ?? true,
-    locations: toLocations(o.locations),
+    locations: toLocations(o.locations, service),
     from: o.from || null,
     to: o.to || null,
+    parts: toParts(o.parts),
     inline: o.inline ?? false,
-    // demo — постоянно открытая витрина: ей по умолчанию место в потоке, а не оверлей
+    // для demo по умолчанию flow
     placement: PLACEMENTS.find((p) => p === o.placement) ?? (o.demo ? 'flow' : 'auto'),
     demo: o.demo ?? false,
     demoEmpty: o.demoEmpty ?? false,
@@ -201,7 +220,11 @@ export function resolveOptions(o: WidgetOptions): ResolvedOptions {
   };
 }
 
-/** data-* на поле → WidgetOptions (для standalone /widget.js). Колбэки через data-* не задаются. */
+/**
+ * data-* на поле → WidgetOptions (для standalone widget.js). Колбэки через data-* не задаются.
+ * Это доверенная разметка: icon вставляется как HTML, url получает ключ и набранный текст. В HTML от
+ * пользователей такие атрибуты оставлять нельзя, в том числе после санитайзера, который пропускает data-*.
+ */
 export function parseDataAttrs(el: HTMLElement): WidgetOptions {
   const d = el.dataset;
   const num = (v: string | undefined): number | undefined => (v == null ? undefined : parseInt(v, 10));
@@ -211,7 +234,7 @@ export function parseDataAttrs(el: HTMLElement): WidgetOptions {
     url: d.url,
     accent: d.accent,
     radius: num(d.radius),
-    // data-icon: "false"/нет → выкл; "true" → стрелка-метка; иное → свой HTML/SVG/emoji
+    // data-icon: "false"/нет → выкл; "true" → иконка сервиса; иное → свой HTML/SVG/emoji
     icon: d.icon == null ? undefined : d.icon === 'false' ? false : d.icon === 'true' ? true : d.icon,
     fields: d.fields,
     selected: d.selected,
@@ -228,6 +251,7 @@ export function parseDataAttrs(el: HTMLElement): WidgetOptions {
     locations: d.locations,
     from: d.from,
     to: d.to,
+    parts: d.parts,
     inline: d.inline === 'true' ? true : undefined,
     placement: d.placement as WidgetOptions['placement'], // валидация — в resolveOptions
     demo: d.demo === 'true' ? true : undefined,
@@ -237,14 +261,16 @@ export function parseDataAttrs(el: HTMLElement): WidgetOptions {
   };
 }
 
-/** `data-fill-postal="#zip"` → `{ postal: '#zip' }`. Алиасы полей — как у data-fields. */
+/** `data-fill-postal="#zip"` → `{ postal: '#zip' }`. */
 function parseFill(d: DOMStringMap): Record<string, string> | undefined {
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(d)) {
     if (!v || !k.startsWith('fill') || 'fill' === k) continue;
-    // fillPostal → postal, fillCityFiasId → city_fias_id
+    // fillPostal → postal, fillCityFiasId → city_fias_id, fillOkveds-0Code → okveds_0_code
+    // (дефис перед цифрой dataset оставляет как есть)
     const alias = k
       .slice(4)
+      .replace(/-/g, '_')
       .replace(/^([A-Z])/, (c) => c.toLowerCase())
       .replace(/([A-Z])/g, (c) => '_' + c.toLowerCase());
     out[alias] = v;

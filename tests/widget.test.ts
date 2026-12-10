@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { attachHints } from '../src/widget/create';
 import type { HintsInstance } from '../src/widget/create';
+import { pick } from './helpers';
 
 const SUGGESTIONS = [
   { value: 'г Москва, ул Мясницкая, д 13', address: { city: 'Москва', street: 'Мясницкая', house: '13' } },
@@ -14,8 +15,9 @@ let fetchMock: ReturnType<typeof vi.fn>;
 const reply = (items: unknown[] = SUGGESTIONS) =>
   ({ ok: true, status: 200, json: async () => ({ suggestions: items }) }) as Response;
 
-/** Ввести текст и дождаться отрисовки: debounce + промисы запроса. */
+/** Ввести текст и дождаться отрисовки. */
 async function type(text: string): Promise<void> {
+  input.focus();
   input.value = text;
   input.dispatchEvent(new Event('input'));
   await vi.advanceTimersByTimeAsync(150);
@@ -67,6 +69,7 @@ describe('жизненный цикл', () => {
 
   it('запрос в полёте не воскрешает панель после destroy', async () => {
     hints = attachHints(input, { key: 'pk', geo: false });
+    input.focus();
     input.value = 'мясницкая';
     input.dispatchEvent(new Event('input'));
     await vi.advanceTimersByTimeAsync(150);
@@ -157,7 +160,7 @@ describe('выбор подсказки', () => {
       input.addEventListener(type, () => events.push(type));
     }
     await type('мясницкая');
-    events.length = 0; // выкидываем событие имитированного ввода — нас интересует только выбор
+    events.length = 0; // событие имитированного ввода не нужно
     pick(items()[0]);
 
     expect(input.value).toBe(SUGGESTIONS[0].value);
@@ -274,9 +277,3 @@ describe('углубление по уровням', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });
-
-/** Выбор пункта: шлём то же событие, что слушает виджет (pointerdown там, где он есть). */
-function pick(el: HTMLElement): void {
-  const type = 'onpointerdown' in el ? 'pointerdown' : 'mousedown';
-  el.dispatchEvent(new MouseEvent(type, { bubbles: true }));
-}

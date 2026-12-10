@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { attachHints, type HintsInstance } from '../src/widget/create';
+import { pick } from './helpers';
 
 const CITY = {
   value: 'г Тверь',
@@ -26,16 +27,12 @@ const el = (): HTMLInputElement => {
 };
 
 async function typeIn(target: HTMLInputElement, text: string): Promise<void> {
+  target.focus();
   target.value = text;
   target.dispatchEvent(new Event('input'));
   await vi.advanceTimersByTimeAsync(150);
   await Promise.resolve();
   await Promise.resolve();
-}
-
-function pick(item: HTMLElement): void {
-  const type = 'onpointerdown' in item ? 'pointerdown' : 'mousedown';
-  item.dispatchEvent(new MouseEvent(type, { bubbles: true }));
 }
 
 const items = (): HTMLElement[] => Array.from(document.querySelectorAll('.hd-item'));
@@ -152,7 +149,7 @@ describe('связанные поля через parent', () => {
     city.dispatchEvent(new Event('input'));
     expect(street.value).toBe('');
 
-    // Даём уйти запросу самого родителя — иначе он попадёт в счётчик вместо дочернего.
+    // Дать завершиться запросу родителя, чтобы он не попал в счётчик.
     await vi.advanceTimersByTimeAsync(150);
     fetchMock.mockClear();
 

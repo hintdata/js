@@ -1,13 +1,11 @@
 /*
- * Стили выпадашки виджета hint-data. Источник правды — этот файл; при сборке widget.js esbuild
- * впекает его в бандл (loader:.css=text) и виджет инжектит сам — подключать отдельным <link> НЕ нужно.
+ * Стили выпадашки виджета. Входят в бандл, виджет подключает их сам.
  *
- * Кастомизация интегратором: переопределите CSS-переменные на .hd-panel в своём CSS, например
+ * Переопределение: CSS-переменные на .hd-panel, например
  *   .hd-panel { --hd-accent: #e5484d; --hd-rad: 8px; }
- * data-accent / data-radius на поле имеют приоритет (ставятся inline) — задавайте ОДИН из способов.
+ * data-accent и data-radius на поле имеют приоритет (ставятся inline).
  */
-/* Дефолты переменных — через :where() (специфичность 0), чтобы ЛЮБОЙ .hd-panel{} интегратора
-   их переопределял независимо от порядка подключения (наш <style> инжектится последним). */
+/* Переменные заданы через :where() (специфичность 0), любой .hd-panel{} их переопределяет. */
 :where(.hd-panel) {
   --hd-accent: #0277ff;
   --hd-rad: 12px;
@@ -44,8 +42,23 @@
   cursor: pointer;
 }
 
+/* Сбрасывает button{} сайта, но уступает его .hd-item{} */
+button:where(.hd-item) {
+  margin: 0;
+  min-width: 0;
+  min-height: 0;
+  height: auto;
+  border-radius: 0;
+  box-shadow: none;
+  color: inherit;
+  font: inherit;
+  letter-spacing: normal;
+  text-transform: none;
+}
+
 .hd-item:hover,
 .hd-item.hd-active {
+  background: rgba(127, 127, 127, 0.12); /* без color-mix */
   background: color-mix(in srgb, var(--hd-accent) 10%, transparent);
 }
 
@@ -96,7 +109,7 @@
   font-style: normal;
 }
 
-/* подсказка-шапка над списком (опция hint, как у dadata) — прилипает к верху при скролле */
+/* шапка над списком (опция hint), прилипает к верху при прокрутке */
 .hd-hint {
   position: sticky;
   top: 0;
@@ -107,16 +120,13 @@
   color: var(--hd-mut);
 }
 
-/* honest-unknown: шапка «адрес не найден» при низкой уверенности */
+/* шапка «адрес не найден» при низкой уверенности */
 .hd-hint.hd-low {
   color: #b45309;
   font-weight: 500;
 }
 
-/* inline-режим: панель в контейнере поля. По умолчанию (placement auto/top/bottom) остаётся
-   absolute — поверх контента, координаты ставит JS (хосту виджет даёт position:relative). */
-
-/* placement:flow — в потоке документа (двигает контент ниже); дефолт demo-витрин */
+/* placement: flow, панель в потоке документа и сдвигает контент ниже */
 .hd-panel.hd-flow {
   position: static;
   width: 100%;

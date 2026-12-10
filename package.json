@@ -1,8 +1,8 @@
 {
   "name": "@hintdata/js",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "type": "module",
-  "description": "Подсказки и стандартизация данных hint-data: data-клиент HintData + готовый виджет attachHints с кастомизацией (zero-deps).",
+  "description": "Подсказки hintdata.ru: клиент HintData и готовый виджет attachHints с настройкой внешнего вида, без зависимостей.",
   "homepage": "https://hintdata.ru",
   "repository": {
     "type": "git",
@@ -13,9 +13,14 @@
   "types": "./dist/index.d.ts",
   "exports": {
     ".": {
-      "types": "./dist/index.d.ts",
-      "import": "./dist/index.js",
-      "require": "./dist/index.cjs"
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/cjs/index.d.ts",
+        "default": "./dist/index.cjs"
+      }
     }
   },
   "unpkg": "./dist/widget.js",
@@ -27,7 +32,7 @@
   "scripts": {
     "build": "node build.mjs && npm run build:types",
     "build:dev": "node build.mjs --dev",
-    "build:types": "tsc -p tsconfig.types.json",
+    "build:types": "tsc -p tsconfig.types.json && tsc -p tsconfig.types.json --outDir dist/cjs",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "format": "prettier --write .",

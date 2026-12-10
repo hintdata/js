@@ -1,16 +1,16 @@
-/** Иконка + инжект стилей выпадашки. CSS — из widget.css (впекается в бандл при сборке). */
+/** Иконки и подключение стилей выпадашки. CSS из widget.css входит в бандл. */
 import css from './widget.css';
 
 const S = 'viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"';
 
-/** Лупа — fallback для неизвестного домена. */
+/** Иконка по умолчанию. */
 export const ICON = `<svg ${S}><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>`;
 
 const TAG = `<svg ${S}><path d="M3 11V4h7l11 11-7 7L3 11Z"/><circle cx="7" cy="8" r="1.5"/></svg>`;
 const GOV = `<svg ${S}><path d="M3 21h18M5 21V9l7-5 7 5v12M10 21v-5h4v5"/></svg>`;
 const ORG = `<svg ${S}><rect x="3" y="7" width="18" height="13" rx="2"/><path d="M8 7V5a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>`;
 
-/** Доменные иконки результата по service. Fallback — ICON (лупа); кастомный data-icon="<svg…>" переопределяет. */
+/** Иконки по service; свой data-icon переопределяет. */
 export const ICONS: Record<string, string> = {
   address: `<svg ${S}><path d="M12 21s7-6.3 7-11a7 7 0 1 0-14 0c0 4.7 7 11 7 11Z"/><circle cx="12" cy="10" r="2.5"/></svg>`,
   cadastre: `<svg ${S}><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M9 3v18"/></svg>`,
@@ -30,13 +30,15 @@ export const ICONS: Record<string, string> = {
   company: ORG,
 };
 
-let injected = false;
+/** Свой <style> у каждого документа: поля бывают и в iframe. */
+const STYLES = new WeakMap<Document, HTMLStyleElement>();
 
 export function injectStyles(doc: Document): void {
-  if (injected) return;
-  injected = true;
-  const el = doc.createElement('style');
-  el.id = 'hd-widget-styles';
-  el.textContent = css;
-  doc.head.appendChild(el);
+  // head мог быть заменён вместе со стилями
+  if (STYLES.get(doc)?.isConnected) return;
+  const style = doc.createElement('style');
+  style.id = 'hd-widget-styles';
+  style.textContent = css;
+  doc.head.appendChild(style);
+  STYLES.set(doc, style);
 }

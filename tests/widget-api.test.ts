@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { attachHints, type HintsInstance } from '../src/widget/create';
 import { HintData } from '../src/core/client';
+import { pick } from './helpers';
 
 const ITEMS = [
   { value: 'г Москва, ул Мясницкая, д 13', address: { city: 'Москва', street: 'Мясницкая', house: '13' } },
@@ -14,6 +15,7 @@ const reply = (items: unknown[] = ITEMS) =>
   ({ ok: true, status: 200, json: async () => ({ suggestions: items }) }) as Response;
 
 async function type(text: string, wait = 150): Promise<void> {
+  input.focus();
   input.value = text;
   input.dispatchEvent(new Event('input'));
   await vi.advanceTimersByTimeAsync(wait);
@@ -307,9 +309,3 @@ describe('общий клиент на форму', () => {
     b.destroy();
   });
 });
-
-/** Выбор пункта: шлём то же событие, что слушает виджет (pointerdown там, где он есть). */
-function pick(el: HTMLElement): void {
-  const type = 'onpointerdown' in el ? 'pointerdown' : 'mousedown';
-  el.dispatchEvent(new MouseEvent(type, { bubbles: true }));
-}

@@ -15,7 +15,7 @@ export default ts.config(
       eqeqeq: ['error', 'always', { null: 'ignore' }],
       'no-console': ['error', { allow: ['warn', 'error'] }],
       '@typescript-eslint/explicit-function-return-type': ['error', { allowExpressions: true }],
-      // Ответ API — нетипизированный JSON: приведение к Suggestion осознанное и локализовано в client.ts.
+      // Ответ API приводится к Suggestion в client.ts.
       '@typescript-eslint/no-unsafe-assignment': 'off',
       '@typescript-eslint/no-unsafe-member-access': 'off',
     },
